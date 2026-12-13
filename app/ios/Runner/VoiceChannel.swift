@@ -477,13 +477,20 @@ final class IOSSpeechChannel: NSObject {
   private final class Playback {
     let id: String
     let format: AVAudioFormat
+    /// The mixer's format, which is what the player node is connected with. The
+    /// network PCM above is source format and is converted into this one.
+    let outputFormat: AVAudioFormat
     let levels: Bool
+    var converter: AVAudioConverter?
     var pending = 0
     var ending = false
     var started = false
     var joiner = IOSPCMChunkJoiner()
-    init(id: String, format: AVAudioFormat, levels: Bool) {
-      self.id = id; self.format = format; self.levels = levels
+    init(id: String, format: AVAudioFormat, outputFormat: AVAudioFormat, levels: Bool) {
+      self.id = id
+      self.format = format
+      self.outputFormat = outputFormat
+      self.levels = levels
     }
   }
 
@@ -665,11 +672,19 @@ final class IOSSpeechChannel: NSObject {
         try mediaAudio.acquire()
       }
       trace("play-open-lease")
-      engine.connect(player, to: engine.mainMixerNode, format: format)
+      // Connect with the mixer's own format, never the network source format.
+      // A call starts the engine with voice processing, whose hardware format
+      // (48 kHz float) cannot be replaced by a 16 kHz int16 player output:
+      // AVAudioEngineGraph::_Connect then raises and the app aborts.
+      engine.disconnectNodeOutput(player)
+      let outputFormat = engine.mainMixerNode.outputFormat(forBus: 0)
+      guard outputFormat.sampleRate > 0, outputFormat.channelCount > 0 else { throw NoMicrophone() }
+      engine.connect(player, to: engine.mainMixerNode, format: outputFormat)
       if !engine.isRunning { try engine.start() }
       trace("play-open-engine")
       guard callActive ? callAudio.isValid : mediaAudio.isValid else { throw NoMicrophone() }
-      playback = Playback(id: id, format: format, levels: args["levels"] as? Bool == true)
+      playback = Playback(id: id, format: format, outputFormat: outputFormat,
+                          levels: args["levels"] as? Bool == true)
       player.volume = 1
       event(["type": "play", "id": id, "what": "start"])
       trace("play-open-ok")
@@ -687,12 +702,28 @@ final class IOSSpeechChannel: NSObject {
       bytes.data.count <= 256 * 1024, playback.pending < 2 * 1024 * 1024 else { return -1 }
     let data = playback.joiner.append(bytes.data)
     guard !data.isEmpty else { return playback.pending }
+    guard let converter = playback.converter
+      ?? AVAudioConverter(from: playback.format, to: playback.outputFormat) else { return -1 }
+    playback.converter = converter
+    let sourceFrames = AVAudioFrameCount(data.count / 2)
     guard
-      let buffer = AVAudioPCMBuffer(pcmFormat: playback.format,
-        frameCapacity: AVAudioFrameCount(data.count / 2)),
-      let samples = buffer.int16ChannelData?[0] else { return -1 }
+      let source = AVAudioPCMBuffer(pcmFormat: playback.format, frameCapacity: sourceFrames),
+      let samples = source.int16ChannelData?[0] else { return -1 }
     data.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: data.count))
-    buffer.frameLength = AVAudioFrameCount(data.count / 2)
+    source.frameLength = sourceFrames
+    let outputFrames = AVAudioFrameCount(
+      Double(sourceFrames) * playback.outputFormat.sampleRate / playback.format.sampleRate) + 32
+    guard let buffer = AVAudioPCMBuffer(pcmFormat: playback.outputFormat,
+      frameCapacity: outputFrames) else { return -1 }
+    var fed = false
+    var conversionError: NSError?
+    let status = converter.convert(to: buffer, error: &conversionError) { _, state in
+      guard !fed else { state.pointee = .noDataNow; return nil }
+      fed = true
+      state.pointee = .haveData
+      return source
+    }
+    guard status != .error, buffer.frameLength > 0 else { return -1 }
     playback.pending += data.count
     let id = playback.id
     let count = data.count
